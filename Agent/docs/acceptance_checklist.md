@@ -74,3 +74,21 @@ py -3 scripts/seed_mysql.py
 py -3 scripts/load_analytics.py
 py -3 scripts/run_demo_acceptance.py
 ```
+
+## H — Counter billing (BILL-01)
+
+| ID | Check | What it proves |
+|---|---|---|
+| H01 | GST is extracted from MRP, not added on top | 2 x ₹100 at 5% leaves the customer paying ₹200, taxable ₹190.48, tax ₹9.52. Guards against the `× 1.05` bug. |
+| H02 | A whole-bill discount is apportioned without rounding drift | ₹10 split across three lines sums back to exactly ₹10, and gross − discount == subtotal. |
+| H03 | Checkout deducts stock and links a sale | Stock falls by the billed quantity and the bill carries a `sale_id`, so billing feeds demand history. |
+| H04 | Stored invoice totals reconcile | cgst+sgst+igst == tax, and taxable+tax+round_off == net payable, as written to the database. |
+| H05 | Short stock is refused, never half-billed | Billing more than is sellable leaves stock untouched and writes no invoice. |
+| H06 | Cancelling a bill restores stock and keeps the record | Units go back on the shelf; the invoice stays, marked CANCELLED. |
+
+## I — Backup (OPS-01)
+
+| ID | Check | What it proves |
+|---|---|---|
+| I01 | Backup log is readable and reports an age | *(optional)* The Overview can say how old the last verified backup is. A fresh install warns rather than fails. |
+| I02 | A restore drill refuses to target the live database | A restore test can never overwrite production. |

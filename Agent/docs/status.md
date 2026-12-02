@@ -25,7 +25,9 @@ Update this file at the end of each major phase.
 | SUB-01 | H1/AWaRe/CDSCO substitutes | **In progress** | Desktop Substitutes page wraps Step 5 + live stock; withheld candidates now listed with the reason they were blocked |
 | FC-03 | Stockout-risk classifier + false-positive analysis | **Completed** | `scripts/run_step6.py`: LightGBM vs logistic regression, cost-based threshold choice, self-reported drift / fatigue warnings; see `docs/false_positives.md` |
 | DATA-06 | Preprocessing design for sponsor data | **Completed (design)** | `docs/preprocessing.md`; priority 1 is populating `demand_coverage` |
-| TEST-01 | Core acceptance suite | **Completed** | `scripts/run_demo_acceptance.py` + `docs/acceptance_checklist.md` (24/24 incl. F01–F03 inventory CRUD + twin stale) |
+| TEST-01 | Core acceptance suite | **Completed** | `scripts/run_demo_acceptance.py` + `docs/acceptance_checklist.md` (39 checks: A–G plus H01–H06 billing and I01–I02 backup) |
+| BILL-01 | Counter billing (cart, GST, discounts, invoice) | **Completed** | `services/billing.py` + desktop *Counter billing* page: cart add / remove / change qty, per-line and whole-bill discounts (apportioned), GST **extracted from MRP** (CGST+SGST or IGST), round-off, printable invoice, customer records, bill cancellation that restores stock. Migration 004. Acceptance H01–H06; `scripts/test_billing_math.py` (56) and `scripts/smoke_billing.py` (30). See `docs/billing.md` |
+| OPS-01 | Database backup and restore | **Completed** | `services/backup.py` + `scripts/backup_db.py`: verified mysqldump, mirror copies, retention (7 daily / 8 weekly), `backup_runs` log, Overview shows backup age, `--drill` restores into a scratch schema and refuses the live one. Off-site leg is configuration, not code. Acceptance I01–I02. See `docs/backup_strategy.md` |
 | SCR-01 | Anemia screening MVP | **Gated** | Research placeholder only (D7=B) |
 | SCR-02 | Other screening modules | **Requires approval** | D8 |
 

@@ -13,6 +13,21 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from services.alerts import compute_live_alerts
+from services.backup import backup_status, create_backup
+from services.billing import (
+    PAYMENT_MODES,
+    BillingError,
+    Cart,
+    cancel_bill,
+    checkout,
+    day_summary,
+    line_for_medicine,
+    list_bills,
+    render_invoice,
+    search_billable,
+    search_customers,
+    upsert_customer,
+)
 from services.db import get_meta, probe_database, set_password
 from services.forecasts import forecast_counts, list_forecast_summary, list_forecast_weeks
 from services.inventory import list_batches_for_medicine, list_stocked_medicines
@@ -69,6 +84,7 @@ from app.labels import (
 )
 
 PAGE_OVERVIEW = "Shop summary (Overview / Twin)"
+PAGE_BILLING = "Counter billing (Cart / Invoice)"
 PAGE_INVENTORY = "Stock (Inventory)"
 PAGE_FORECASTS = "Sales predictions (Forecasts)"
 PAGE_RECS = "What to order (Recommendations)"
@@ -79,6 +95,7 @@ PAGE_SETTINGS = "Settings"
 
 PAGES = [
     PAGE_OVERVIEW,
+    PAGE_BILLING,
     PAGE_INVENTORY,
     PAGE_FORECASTS,
     PAGE_RECS,
@@ -132,6 +149,22 @@ def overview_text() -> str:
             )
         else:
             twin_status = "Up to date (IN SYNC)"
+        try:
+            bs = backup_status()
+            backup_line = ("Backup: " + str(bs.get("message", "")) +
+                           ("" if bs.get("copies") else
+                            "  (no second copy — see docs/backup_strategy.md)"))
+        except Exception:  # noqa: BLE001
+            backup_line = "Backup: no backup log yet — run scripts/apply_migration_004.py"
+        try:
+            today = day_summary()
+            till_line = (
+                f"Counter today: {today['n_bills']} bills, "
+                f"₹{float(today['net_payable']):,.2f} taken, "
+                f"₹{float(today['tax_amount']):,.2f} GST collected"
+            )
+        except Exception:  # noqa: BLE001
+            till_line = "Counter today: billing tables not created yet"
         return (
             "Shop summary — live (Pharmacy Digital Twin)\n\n"
             f"Medicines in the India reference list (catalog knowledge base): "
@@ -142,12 +175,14 @@ def overview_text() -> str:
             f"Shop snapshot last updated (twin sync, UTC): {summary.get('synced_at', 'n/a')}\n"
             f"Snapshot status (twin status): {twin_status}\n"
             f"Type of data (data mode): {plain(SOURCE, meta.get('data_mode', 'unknown'))}\n"
-            f"Data last loaded (last seed): {meta.get('last_seed_at', 'n/a')}\n\n"
+            f"Data last loaded (last seed): {meta.get('last_seed_at', 'n/a')}\n"
+            f"{till_line}\n"
+            f"{backup_line}\n\n"
             f"Note: {summary.get('label', '')}\n\n"
             "Stock changes only affect this shop's own list (pharmacy working copy) — "
             "the 250k+ India reference list is never changed.\n"
-            "Pages: Stock · Sales predictions · What to order · Warnings · "
-            "What-if practice · Alternative medicines"
+            "Pages: Counter billing · Stock · Sales predictions · What to order · "
+            "Warnings · What-if practice · Alternative medicines"
         )
     except Exception as exc:  # noqa: BLE001
         return f"Connected, but twin summary failed:\n{exc}"
@@ -208,6 +243,9 @@ class PharmTwinApp(tk.Tk):
         tk.Button(left, text="Update shop snapshot (twin)", command=self._refresh_twin).pack(
             fill=tk.X, pady=4
         )
+        tk.Button(left, text="Back up the database now", command=self._run_backup).pack(
+            fill=tk.X, pady=4
+        )
 
         self.content = tk.Frame(body)
         self.content.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -255,6 +293,8 @@ class PharmTwinApp(tk.Tk):
         self._clear_page()
         if name == PAGE_OVERVIEW:
             self._page_text(overview_text())
+        elif name == PAGE_BILLING:
+            self._page_billing()
         elif name == PAGE_INVENTORY:
             self._page_inventory()
         elif name == PAGE_FORECASTS:
@@ -276,6 +316,445 @@ class PharmTwinApp(tk.Tk):
         text.pack(fill=tk.BOTH, expand=True)
         text.insert(tk.END, body)
         text.config(state=tk.DISABLED)
+
+    def _page_billing(self) -> None:
+        """Counter billing: build a cart, apply discounts, print a GST invoice.
+
+        The cart lives only in memory. Nothing touches stock until Finish bill,
+        and that writes the invoice and the stock deduction in one transaction.
+        """
+        cart: Cart = getattr(self, "_cart", None) or Cart()
+        self._cart = cart
+        customer: dict[str, object] = getattr(self, "_bill_customer", {}) or {}
+        self._bill_customer = customer
+
+        note = tk.Label(
+            self.page_host,
+            text=("Prices are MRP, which already includes GST — the tax shown is taken OUT "
+                  "of the price, not added on top. Stock moves only when you finish the bill."),
+            anchor="w", fg="#7a3e00", wraplength=1100, justify=tk.LEFT,
+        )
+        note.pack(fill=tk.X, pady=(0, 6))
+
+        paned = tk.PanedWindow(self.page_host, orient=tk.HORIZONTAL, sashrelief=tk.RAISED)
+        paned.pack(fill=tk.BOTH, expand=True)
+        left = tk.Frame(paned)
+        right = tk.Frame(paned)
+        paned.add(left, width=560)
+        paned.add(right)
+
+        # ---------------------------------------------------------- search side
+        srow = tk.Frame(left)
+        srow.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(srow, text="Find medicine:").pack(side=tk.LEFT)
+        q = tk.Entry(srow, width=26)
+        q.pack(side=tk.LEFT, padx=4)
+        tk.Label(srow, text="Qty:").pack(side=tk.LEFT, padx=(8, 2))
+        qty_e = tk.Entry(srow, width=6)
+        qty_e.insert(0, "1")
+        qty_e.pack(side=tk.LEFT)
+
+        scols = ("name", "stock", "mrp", "gst")
+        stree = ttk.Treeview(left, columns=scols, show="headings", height=18)
+        for c, h, w in (("name", "Medicine", 250), ("stock", "In stock", 80),
+                        ("mrp", "Price (MRP)", 95), ("gst", "GST %", 60)):
+            stree.heading(c, text=h)
+            stree.column(c, width=w, anchor=tk.W)
+        sysb = ttk.Scrollbar(left, orient=tk.VERTICAL, command=stree.yview)
+        stree.configure(yscrollcommand=sysb.set)
+        stree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sysb.pack(side=tk.RIGHT, fill=tk.Y)
+        found: dict[str, dict] = {}
+
+        # ---------------------------------------------------------- cart side
+        tk.Label(right, text="Bill", anchor="w", font=("Segoe UI", 11, "bold")).pack(fill=tk.X)
+        ccols = ("item", "qty", "mrp", "disc", "amount")
+        ctree = ttk.Treeview(right, columns=ccols, show="headings", height=11)
+        for c, h, w in (("item", "Medicine", 230), ("qty", "Qty", 60),
+                        ("mrp", "Price", 85), ("disc", "Discount", 90),
+                        ("amount", "Amount", 100)):
+            ctree.heading(c, text=h)
+            ctree.column(c, width=w, anchor=tk.W)
+        ctree.pack(fill=tk.BOTH, expand=True)
+        in_cart: dict[str, int] = {}
+
+        totals_lbl = tk.Label(right, text="", anchor="w", justify=tk.LEFT,
+                              font=("Consolas", 10))
+        totals_lbl.pack(fill=tk.X, pady=(6, 4))
+
+        cust_lbl = tk.Label(right, text="Customer: Walk-in", anchor="w", fg="#333333")
+        cust_lbl.pack(fill=tk.X)
+
+        def refresh_cart() -> None:
+            ctree.delete(*ctree.get_children())
+            in_cart.clear()
+            try:
+                t = cart.totals()
+            except BillingError as exc:
+                totals_lbl.config(text=f"Cannot price this bill: {exc}")
+                return
+            for r in t["lines"]:
+                iid = ctree.insert("", tk.END, values=(
+                    r["description"][:40], f"{float(r['qty']):g}",
+                    f"{float(r['unit_mrp']):.2f}", f"{float(r['discount_amount']):.2f}",
+                    f"{float(r['line_net']):.2f}",
+                ))
+                in_cart[iid] = int(r["medicine_id"])
+            tax_label = "IGST" if t["is_interstate"] else "CGST + SGST"
+            totals_lbl.config(text=(
+                f"Items {len(t['lines'])}    Gross {float(t['gross_amount']):>10.2f}\n"
+                f"Discount        {float(t['discount_total']):>10.2f}\n"
+                f"Taxable value   {float(t['taxable_amount']):>10.2f}\n"
+                f"{tax_label:<15} {float(t['tax_amount']):>10.2f}\n"
+                f"Round off       {float(t['round_off']):>10.2f}\n"
+                f"NET PAYABLE     {float(t['net_payable']):>10.2f}"
+            ))
+            name = customer.get("name") or "Walk-in"
+            cust_lbl.config(text=f"Customer: {name}")
+
+        def load_search() -> None:
+            stree.delete(*stree.get_children())
+            found.clear()
+            try:
+                rows = search_billable(q.get(), limit=60)
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("Billing", str(exc))
+                return
+            for r in rows:
+                mrp = r.get("effective_mrp")
+                iid = stree.insert("", tk.END, values=(
+                    r["name"][:44], f"{float(r['sellable_qty']):g}",
+                    "-" if mrp is None else f"{float(mrp):.2f}",
+                    f"{float(r['gst_rate']):g}",
+                ))
+                found[iid] = r
+
+        def add_selected(_event=None) -> None:
+            sel = stree.selection()
+            if not sel:
+                messagebox.showinfo("Billing", "Pick a medicine from the list first.")
+                return
+            row = found[sel[0]]
+            try:
+                want = float(qty_e.get() or "1")
+                have = float(row["sellable_qty"])
+                qty = want
+                requested = None
+                if want > have:
+                    if have <= 0:
+                        messagebox.showwarning(
+                            "Out of stock",
+                            f"{row['name']} has no sellable stock.\n\n"
+                            f"The shortfall is still recorded as demand that was asked for "
+                            f"and could not be served — use the Substitutes page to offer "
+                            f"an alternative.",
+                        )
+                        return
+                    if not messagebox.askyesno(
+                        "Not enough stock",
+                        f"{row['name']}: asked for {want:g}, only {have:g} sellable.\n\n"
+                        f"Bill {have:g} and record {want - have:g} as unmet demand?",
+                    ):
+                        return
+                    qty, requested = have, want
+                cart.add(line_for_medicine(int(row["medicine_id"]), qty, requested_qty=requested))
+            except (BillingError, ValueError) as exc:
+                messagebox.showerror("Billing", str(exc))
+                return
+            refresh_cart()
+
+        def remove_selected() -> None:
+            sel = ctree.selection()
+            if not sel:
+                return
+            cart.remove(in_cart[sel[0]])
+            refresh_cart()
+
+        def change_qty() -> None:
+            sel = ctree.selection()
+            if not sel:
+                return
+            val = simpledialog.askstring("Quantity", "New quantity (0 removes the line):",
+                                         parent=self)
+            if val is None:
+                return
+            try:
+                cart.set_qty(in_cart[sel[0]], val)
+            except (BillingError, ValueError) as exc:
+                messagebox.showerror("Billing", str(exc))
+                return
+            refresh_cart()
+
+        def line_discount() -> None:
+            sel = ctree.selection()
+            if not sel:
+                messagebox.showinfo("Discount", "Pick a line in the bill first.")
+                return
+            val = simpledialog.askstring(
+                "Line discount", "Discount for this line — '10%' or a rupee amount:",
+                parent=self)
+            if val is None:
+                return
+            try:
+                val = val.strip()
+                if val.endswith("%"):
+                    cart.set_line_discount(in_cart[sel[0]], pct=val[:-1], amount=0)
+                else:
+                    cart.set_line_discount(in_cart[sel[0]], pct=0, amount=val or 0)
+                cart.totals()
+            except (BillingError, ValueError) as exc:
+                messagebox.showerror("Discount", str(exc))
+                cart.set_line_discount(in_cart[sel[0]], pct=0, amount=0)
+            refresh_cart()
+
+        def bill_discount() -> None:
+            val = simpledialog.askstring(
+                "Whole-bill discount",
+                "Discount on the whole bill — '5%' or a rupee amount.\n"
+                "It is shared across the lines in proportion to their value,\n"
+                "so each line's tax is reduced correctly.", parent=self)
+            if val is None:
+                return
+            try:
+                val = val.strip()
+                if val.endswith("%"):
+                    cart.set_bill_discount(pct=val[:-1], amount=0)
+                else:
+                    cart.set_bill_discount(pct=0, amount=val or 0)
+                cart.totals()
+            except (BillingError, ValueError) as exc:
+                messagebox.showerror("Discount", str(exc))
+                cart.set_bill_discount(pct=0, amount=0)
+            refresh_cart()
+
+        def pick_customer() -> None:
+            name = simpledialog.askstring(
+                "Customer", "Customer name (leave blank for a walk-in sale):", parent=self)
+            if name is None:
+                return
+            if not name.strip():
+                customer.clear()
+                cart.customer_id = None
+                refresh_cart()
+                return
+            existing = search_customers(name, limit=5)
+            if existing and messagebox.askyesno(
+                "Customer", f"Use the saved customer '{existing[0]['name']}'"
+                            f"{' (' + existing[0]['phone'] + ')' if existing[0]['phone'] else ''}?"
+            ):
+                chosen = existing[0]
+            else:
+                phone = simpledialog.askstring("Customer", "Phone (optional):", parent=self)
+                gstin = simpledialog.askstring(
+                    "Customer", "GSTIN (only for a business buyer, optional):", parent=self)
+                try:
+                    cid = upsert_customer(name, phone=phone, gstin=gstin)
+                except BillingError as exc:
+                    messagebox.showerror("Customer", str(exc))
+                    return
+                chosen = {"customer_id": cid, "name": name.strip(),
+                          "phone": phone, "gstin": gstin, "state_code": None}
+            customer.clear()
+            customer.update(chosen)
+            cart.customer_id = int(chosen["customer_id"])
+            shop_state = (get_meta("shop_state_code") or "27")
+            cs = chosen.get("state_code")
+            cart.is_interstate = bool(cs and str(cs) != str(shop_state))
+            refresh_cart()
+
+        def finish_bill() -> None:
+            if cart.is_empty:
+                messagebox.showinfo("Billing", "Add something to the bill first.")
+                return
+            t = cart.totals()
+            mode = simpledialog.askstring(
+                "Payment", f"Net payable ₹{float(t['net_payable']):.2f}\n\n"
+                           f"Payment mode ({'/'.join(PAYMENT_MODES)}):",
+                initialvalue="CASH", parent=self)
+            if mode is None:
+                return
+            mode = (mode or "CASH").strip().upper()
+            if mode not in PAYMENT_MODES:
+                messagebox.showerror("Payment", f"'{mode}' is not a payment mode.")
+                return
+            try:
+                res = checkout(cart, payment_mode=mode)
+            except (BillingError, StockError, InventoryGuardError) as exc:
+                messagebox.showerror("Billing", str(exc))
+                return
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("Billing", f"The bill was not saved: {exc}")
+                return
+            cart.clear()
+            customer.clear()
+            cart.customer_id = None
+            cart.is_interstate = False
+            refresh_cart()
+            load_search()
+            self._show_invoice(int(res["bill_id"]))
+
+        def recent_bills() -> None:
+            self._show_bill_list()
+
+        btns1 = tk.Frame(right)
+        btns1.pack(fill=tk.X, pady=(6, 2))
+        tk.Button(btns1, text="Add to bill", command=add_selected).pack(side=tk.LEFT, padx=2)
+        tk.Button(btns1, text="Remove line", command=remove_selected).pack(side=tk.LEFT, padx=2)
+        tk.Button(btns1, text="Change qty", command=change_qty).pack(side=tk.LEFT, padx=2)
+        tk.Button(btns1, text="Line discount", command=line_discount).pack(side=tk.LEFT, padx=2)
+
+        btns2 = tk.Frame(right)
+        btns2.pack(fill=tk.X, pady=2)
+        tk.Button(btns2, text="Bill discount", command=bill_discount).pack(side=tk.LEFT, padx=2)
+        tk.Button(btns2, text="Customer...", command=pick_customer).pack(side=tk.LEFT, padx=2)
+        tk.Button(btns2, text="Clear bill",
+                  command=lambda: (cart.clear(), customer.clear(), refresh_cart())
+                  ).pack(side=tk.LEFT, padx=2)
+        tk.Button(btns2, text="Past bills", command=recent_bills).pack(side=tk.LEFT, padx=2)
+        tk.Button(btns2, text="FINISH BILL", command=finish_bill,
+                  font=("Segoe UI", 10, "bold")).pack(side=tk.LEFT, padx=8)
+
+        tk.Button(srow, text="Search", command=load_search).pack(side=tk.LEFT, padx=6)
+        q.bind("<Return>", lambda _e: load_search())
+        stree.bind("<Double-1>", add_selected)
+
+        load_search()
+        refresh_cart()
+
+    def _show_invoice(self, bill_id: int) -> None:
+        """Show the printable invoice in a window the cashier can copy or save."""
+        try:
+            text = render_invoice(bill_id)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Invoice", str(exc))
+            return
+        win = tk.Toplevel(self)
+        win.title("Invoice")
+        win.geometry("700x620")
+        box = tk.Text(win, wrap=tk.NONE, font=("Consolas", 10))
+        box.pack(fill=tk.BOTH, expand=True)
+        box.insert(tk.END, text)
+        box.config(state=tk.DISABLED)
+
+        def save() -> None:
+            out = ROOT / "data" / "invoices"
+            out.mkdir(parents=True, exist_ok=True)
+            path = out / f"invoice-{bill_id}.txt"
+            path.write_text(text, encoding="utf-8")
+            messagebox.showinfo("Invoice", f"Saved to\n{path}")
+
+        tk.Button(win, text="Save to file", command=save).pack(pady=6)
+
+    def _show_bill_list(self) -> None:
+        """Past bills, with the day's takings and a way to cancel a wrong bill."""
+        win = tk.Toplevel(self)
+        win.title("Past bills")
+        win.geometry("980x520")
+
+        summary = tk.Label(win, text="", anchor="w", justify=tk.LEFT)
+        summary.pack(fill=tk.X, padx=6, pady=4)
+
+        cols = ("bill_no", "when", "customer", "items", "tax", "net", "status")
+        tree = ttk.Treeview(win, columns=cols, show="headings")
+        for c, h, w in (("bill_no", "Invoice", 170), ("when", "Date", 140),
+                        ("customer", "Customer", 180), ("items", "Lines", 60),
+                        ("tax", "Tax", 90), ("net", "Net", 100), ("status", "Status", 100)):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor=tk.W)
+        tree.pack(fill=tk.BOTH, expand=True, padx=6)
+        ids: dict[str, int] = {}
+
+        def load() -> None:
+            tree.delete(*tree.get_children())
+            ids.clear()
+            try:
+                rows = list_bills(limit=200)
+                day = day_summary()
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("Bills", str(exc))
+                return
+            for r in rows:
+                iid = tree.insert("", tk.END, values=(
+                    r["bill_no"], f"{r['billed_at']:%d-%m-%Y %H:%M}", r["customer_name"],
+                    r["n_items"], f"{float(r['tax_amount']):.2f}",
+                    f"{float(r['net_payable']):.2f}", r["status"],
+                ))
+                ids[iid] = int(r["bill_id"])
+            modes = ", ".join(
+                f"{m['payment_mode']} {float(m['amount']):.2f}" for m in day["by_payment_mode"]
+            ) or "nothing yet"
+            summary.config(text=(
+                f"Today ({day['day']}): {day['n_bills']} bills, "
+                f"₹{float(day['net_payable']):.2f} taken, "
+                f"₹{float(day['tax_amount']):.2f} GST, "
+                f"₹{float(day['discount_total']):.2f} given as discount, "
+                f"{day['n_cancelled']} cancelled.    By payment mode: {modes}"
+            ))
+
+        def view() -> None:
+            sel = tree.selection()
+            if sel:
+                self._show_invoice(ids[sel[0]])
+
+        def cancel() -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            bid = ids[sel[0]]
+            no = tree.item(sel[0], "values")[0]
+            if not messagebox.askyesno(
+                "Cancel bill",
+                f"Cancel invoice {no}?\n\n"
+                f"The stock goes back on the shelf and the sale stops counting as demand.\n"
+                f"The invoice is kept, marked CANCELLED — it is never deleted.",
+            ):
+                return
+            reason = simpledialog.askstring("Cancel bill", "Reason:", parent=win) or ""
+            try:
+                res = cancel_bill(bid, reason)
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("Cancel bill", str(exc))
+                return
+            messagebox.showinfo(
+                "Cancel bill",
+                f"{res['bill_no']} cancelled. {res['units_restored']:g} units returned to stock.")
+            load()
+
+        row = tk.Frame(win)
+        row.pack(fill=tk.X, pady=6)
+        tk.Button(row, text="View invoice", command=view).pack(side=tk.LEFT, padx=6)
+        tk.Button(row, text="Cancel this bill", command=cancel).pack(side=tk.LEFT, padx=6)
+        tk.Button(row, text="Refresh", command=load).pack(side=tk.LEFT, padx=6)
+        tree.bind("<Double-1>", lambda _e: view())
+        load()
+
+    def _run_backup(self) -> None:
+        """Back up now, from the sidebar. Reports where the copies went."""
+        mirror = simpledialog.askstring(
+            "Back up now",
+            "Second location for the copy (a USB drive or another disk).\n"
+            "Leave blank to write only to the shop's own disk — but then the\n"
+            "backup does not survive this machine being lost.",
+            parent=self,
+        )
+        if mirror is None:
+            return
+        mirrors = [mirror.strip()] if mirror.strip() else []
+        try:
+            r = create_backup(mirrors=mirrors)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Backup", f"Backup failed: {exc}")
+            return
+        where = "\n".join(r["mirrors_written"]) or "(no second copy)"
+        messagebox.showinfo(
+            "Backup",
+            f"{'Verified' if r['verified'] else 'NOT VERIFIED'}\n\n"
+            f"File: {r['path']}\n"
+            f"Size: {r['bytes'] / 1024 / 1024:.1f} MB\n"
+            f"Also copied to:\n{where}\n\n"
+            f"{r['verify_note']}",
+        )
+        self._refresh()
 
     def _page_inventory(self) -> None:
         tip = tk.Label(

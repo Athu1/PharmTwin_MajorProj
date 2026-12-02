@@ -20,3 +20,9 @@ data/raw/
 Thumbs.db
 .idea/
 .vscode/
+
+# Backups and invoices — these contain the shop's real data.
+# A database dump in version control is a data leak.
+backups/
+*.sql.gz
+data/invoices/

@@ -666,6 +666,194 @@ def _check_desktop_import(report: Report) -> None:
         report.add("E01", "Desktop app module imports", False, str(exc))
 
 
+def _check_billing(report: Report) -> None:
+    """H — counter billing: tax is extracted from MRP, discounts are apportioned,
+    checkout is all-or-nothing, and a cancellation puts the stock back."""
+    from datetime import date, timedelta
+    from decimal import Decimal
+
+    from services.billing import (
+        Cart, CartLine, cancel_bill, checkout, compute_totals, get_bill, line_for_medicine,
+    )
+    from services.db import get_connection
+
+    D = Decimal
+    tag = "ACC-BILL"
+
+    # H01 — the arithmetic, with no database involved at all.
+    try:
+        t = compute_totals([
+            CartLine(medicine_id=0, name="x", qty=D("2"), unit_mrp=D("100"), gst_rate=D("5"))
+        ])
+        ok = (t["taxable_amount"] == D("190.48") and t["tax_amount"] == D("9.52")
+              and t["net_payable"] == D("200.00"))
+        report.add(
+            "H01", "GST is extracted from MRP, not added on top", ok,
+            f"2 x ₹100 at 5% -> taxable {t['taxable_amount']}, tax {t['tax_amount']}, "
+            f"payable {t['net_payable']} (payable must stay ₹200)",
+        )
+    except Exception as exc:  # noqa: BLE001
+        report.add("H01", "GST is extracted from MRP, not added on top", False, str(exc))
+        return
+
+    # H02 — a whole-bill discount must not lose or invent a paisa.
+    try:
+        lines = [CartLine(medicine_id=i, name=f"L{i}", qty=D("1"), unit_mrp=p, gst_rate=D("5"))
+                 for i, p in enumerate((D("33.33"), D("33.33"), D("33.34")))]
+        t = compute_totals(lines, bill_discount_amount=D("10.00"))
+        shares = sum(r["discount_amount"] for r in t["lines"])
+        ok = shares == D("10.00") and (
+            t["gross_amount"] - t["discount_total"] == t["subtotal"])
+        report.add(
+            "H02", "Bill discount is apportioned without rounding drift", ok,
+            f"₹10 across three lines -> shares sum to ₹{shares}; "
+            f"gross-discount == subtotal: "
+            f"{t['gross_amount'] - t['discount_total']} == {t['subtotal']}",
+        )
+    except Exception as exc:  # noqa: BLE001
+        report.add("H02", "Bill discount is apportioned without rounding drift", False, str(exc))
+
+    # H03-H06 need stock, so build a throwaway medicine and clean it up.
+    mid = None
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO medicines (name, unit_mrp, gst_rate, hsn_code, source_system, "
+                "is_active) VALUES (%s, 100.00, 5.00, '3004', 'dev_synthetic', 1)",
+                (f"{tag} Paracetamol",),
+            )
+            mid = int(cur.lastrowid)
+            cur.execute(
+                "INSERT INTO medicine_batches (medicine_id, batch_no, expiry_date, qty_on_hand, "
+                "unit_mrp) VALUES (%s,%s,%s,10,100.00)",
+                (mid, f"{tag}-1", date.today() + timedelta(days=365)),
+            )
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        conn.close()
+        report.add("H03", "Billing checkout", False, f"could not create fixture: {exc}")
+        return
+    finally:
+        conn.close()
+
+    def on_hand() -> float:
+        c = get_connection()
+        try:
+            with c.cursor() as cur:
+                cur.execute(
+                    "SELECT COALESCE(SUM(qty_on_hand),0) AS q FROM medicine_batches "
+                    "WHERE medicine_id=%s", (mid,))
+                return float(cur.fetchone()["q"])
+        finally:
+            c.close()
+
+    bill_id = None
+    try:
+        # H03 — checkout moves stock and writes one invoice.
+        cart = Cart()
+        cart.add(line_for_medicine(mid, 3))
+        res = checkout(cart, payment_mode="CASH")
+        bill_id = int(res["bill_id"])
+        bill = get_bill(bill_id)
+        ok = on_hand() == 7.0 and bill["status"] == "FINAL" and bool(bill["sale_id"])
+        report.add(
+            "H03", "Checkout deducts stock and links a sale", ok,
+            f"{bill['bill_no']}: stock 10 -> {on_hand():g}, status {bill['status']}, "
+            f"sale_id {bill['sale_id']}",
+        )
+
+        # H04 — stored tax must reconcile exactly.
+        stored = (D(str(bill["cgst_amount"])) + D(str(bill["sgst_amount"]))
+                  + D(str(bill["igst_amount"])))
+        recon = (D(str(bill["taxable_amount"])) + D(str(bill["tax_amount"]))
+                 + D(str(bill["round_off"])) == D(str(bill["net_payable"])))
+        report.add(
+            "H04", "Stored invoice totals reconcile", stored == D(str(bill["tax_amount"])) and recon,
+            f"cgst+sgst+igst = {stored} vs tax {bill['tax_amount']}; "
+            f"taxable+tax+roundoff == net_payable: {recon}",
+        )
+
+        # H05 — a bill that cannot be served is refused whole.
+        before = on_hand()
+        cart2 = Cart()
+        cart2.add(line_for_medicine(mid, 9999))
+        refused = False
+        try:
+            checkout(cart2)
+        except Exception:  # noqa: BLE001
+            refused = True
+        report.add(
+            "H05", "Short stock is refused, never half-billed", refused and on_hand() == before,
+            f"billing 9999 units refused={refused}; stock unchanged at {on_hand():g}",
+        )
+
+        # H06 — cancelling restores stock and keeps the invoice.
+        c = cancel_bill(bill_id, "acceptance check")
+        after = get_bill(bill_id)
+        report.add(
+            "H06", "Cancelling a bill restores stock and keeps the record",
+            on_hand() == 10.0 and after["status"] == "CANCELLED",
+            f"{c['units_restored']:g} units back (stock {on_hand():g}), "
+            f"invoice {after['bill_no']} kept as {after['status']}",
+        )
+    except Exception as exc:  # noqa: BLE001
+        report.add("H03", "Billing checkout", False, str(exc))
+    finally:
+        c = get_connection()
+        try:
+            with c.cursor() as cur:
+                if bill_id:
+                    cur.execute("SELECT sale_id FROM bills WHERE bill_id=%s", (bill_id,))
+                    row = cur.fetchone()
+                    cur.execute("DELETE FROM bill_items WHERE bill_id=%s", (bill_id,))
+                    cur.execute("DELETE FROM bills WHERE bill_id=%s", (bill_id,))
+                    if row and row["sale_id"]:
+                        cur.execute("DELETE FROM sales_items WHERE sale_id=%s", (row["sale_id"],))
+                        cur.execute("DELETE FROM sales_transactions WHERE sale_id=%s",
+                                    (row["sale_id"],))
+                cur.execute("DELETE FROM stock_movements WHERE medicine_id=%s", (mid,))
+                cur.execute("DELETE FROM sales_items WHERE medicine_id=%s", (mid,))
+                cur.execute("DELETE FROM recommendations WHERE medicine_id=%s", (mid,))
+                cur.execute("DELETE FROM medicine_batches WHERE medicine_id=%s", (mid,))
+                cur.execute("DELETE FROM medicines WHERE medicine_id=%s", (mid,))
+            c.commit()
+        except Exception:  # noqa: BLE001
+            c.rollback()
+        finally:
+            c.close()
+
+
+def _check_backup(report: Report) -> None:
+    """I — the backup log exists and a drill cannot overwrite the live database."""
+    from services.backup import BackupError, backup_status, restore_drill
+    from services.db import _cfg
+
+    try:
+        s = backup_status()
+        report.add(
+            "I01", "Backup log is readable and reports an age",
+            "message" in s,
+            s.get("message", "no message"),
+            required=False,   # a fresh install has never backed up; that is a warning
+        )
+    except Exception as exc:  # noqa: BLE001
+        report.add("I01", "Backup log is readable", False, str(exc), required=False)
+
+    live = _cfg()["database"]
+    refused = False
+    try:
+        restore_drill("/nonexistent.sql.gz", scratch_db=live)
+    except BackupError as exc:
+        refused = "Refusing to restore over the live database" in str(exc)
+    except Exception:  # noqa: BLE001
+        refused = False
+    report.add(
+        "I02", "A restore drill refuses to target the live database", refused,
+        f"restore_drill(scratch_db='{live}') was refused before touching anything",
+    )
+
+
 def main() -> int:
     import argparse
 
@@ -673,7 +861,7 @@ def main() -> int:
     p.add_argument(
         "--skip-write-checks",
         action="store_true",
-        help="Skip F01–F03 and G01–G05 (they add + remove temporary pharmacy SKUs)",
+        help="Skip F01–F03, G01–G05 and H03–H06 (they add + remove temporary SKUs)",
     )
     args = p.parse_args()
 
@@ -691,6 +879,8 @@ def main() -> int:
         if not args.skip_write_checks:
             _check_inventory_crud(report)
             _check_stock_ops(report)
+            _check_billing(report)
+        _check_backup(report)
     _check_offline_artifacts(report)
     _check_desktop_import(report)
 
